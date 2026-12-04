@@ -7,6 +7,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 root_dir = Path(__file__).resolve().parents[2]
 backend_dir = Path(__file__).resolve().parents[1]
 
+_DEV_DEFAULT_SECRET_KEY = "routex-dev-secret-key-change-in-production-123456789"
+
+
 class Settings(BaseSettings):
     PROJECT_NAME: str = "RouteX - Intelligent Emergency Traffic Management System"
     VERSION: str = "1.0.0"
@@ -18,7 +21,10 @@ class Settings(BaseSettings):
     PORT: int = Field(default=8000, validation_alias=AliasChoices("PORT", "ROUTEX_PORT"))
     
     # Security
-    SECRET_KEY: str = "routex-dev-secret-key-change-in-production-123456789"
+    SECRET_KEY: str = Field(
+        default=_DEV_DEFAULT_SECRET_KEY,
+        validation_alias=AliasChoices("SECRET_KEY", "ROUTEX_SECRET_KEY")
+    )
     ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 1 day
     
@@ -49,6 +55,13 @@ class Settings(BaseSettings):
                     "configure a persistent PostgreSQL DATABASE_URL in your hosting environment settings "
                     "(e.g., from Neon.tech: postgresql://<user>:<password>@<host>/<database>?sslmode=require)."
                 )
+            secret = (self.SECRET_KEY or "").strip()
+            if not secret or secret == _DEV_DEFAULT_SECRET_KEY or len(secret) < 16:
+                raise ValueError(
+                    "FATAL CONFIGURATION ERROR: RouteX is running in production mode (ENVIRONMENT='production'), "
+                    "but SECRET_KEY is missing, too short, or still uses the insecure development default. "
+                    "Set SECRET_KEY (or ROUTEX_SECRET_KEY) to a strong random value (at least 16 characters)."
+                )
         return self
     
     # Operational limits & timing
@@ -61,13 +74,18 @@ class Settings(BaseSettings):
     SIMULATED_MODE_ALLOWED: bool = True
     
     # CORS
-    CORS_ORIGINS: Union[List[str], str] = [
-        "http://localhost:5173",
-        "http://localhost:3000",
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:3000",
-        "*"
-    ]
+    CORS_ORIGINS: Union[List[str], str] = Field(
+        default=[
+            "http://localhost:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:5173",
+            "http://127.0.0.1:3000",
+            "https://localhost",
+            "capacitor://localhost",
+            "*"
+        ],
+        validation_alias=AliasChoices("CORS_ORIGINS", "ROUTEX_CORS_ORIGINS")
+    )
 
     @field_validator("CORS_ORIGINS", mode="before")
     @classmethod
@@ -103,6 +121,7 @@ class Settings(BaseSettings):
             ".env"
         ),
         env_prefix="ROUTEX_",
+        populate_by_name=True,
         extra="ignore"
     )
 

@@ -8,7 +8,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from sqlalchemy import text
 from .config import settings
-from .database import engine, Base, SessionLocal, get_db, ensure_schema_compatibility
+from .database import (
+    engine,
+    Base,
+    SessionLocal,
+    get_db,
+    ensure_schema_compatibility,
+    begin_database_initialization,
+    get_database_init_state,
+    wait_for_init_shutdown,
+)
 from .models import User, UserRole, Ambulance, Junction, SignalState, RegisteredDevice, DeviceType, Hospital, HospitalReadiness, utc_now
 from .auth import hash_password, verify_password, verify_jwt_user
 from .services.ws_manager import ws_manager
@@ -22,14 +31,15 @@ logger = logging.getLogger("routex")
 
 def seed_initial_data():
     """
-    Seeds initial default users, ambulances, and junctions for immediate testing.
-    Idempotent: Only creates missing entities; never modifies or resets existing user passwords.
+    Seeds initial default users, ambulances, junctions, registered devices, and hospitals.
+    Batches lookups for fast remote Neon startup and preserves existing accounts and passwords.
     """
     db = SessionLocal()
     try:
-        # 1. Seed Users (Check each individually; preserve existing accounts and passwords)
         import os
         from sqlalchemy import func
+
+        # 1. Seed Users (single batched lookup; preserve existing accounts and passwords)
         operator_pwd = os.getenv("ROUTEX_OPERATOR_PASSWORD", "operator123")
         admin_pwd = os.getenv("ROUTEX_ADMIN_PASSWORD", "admin123")
         driver_pwd = os.getenv("ROUTEX_DRIVER_PASSWORD", "driver123")
@@ -41,59 +51,77 @@ def seed_initial_data():
             ("driver1@routex.org", driver_pwd, "Ambulance Driver Mark", UserRole.DRIVER),
             ("citizen@routex.org", citizen_pwd, "Citizen Road User", UserRole.CITIZEN),
         ]
+        target_emails = [u[0] for u in seed_users]
+        existing_emails = {
+            row[0]
+            for row in db.query(func.lower(User.email)).filter(func.lower(User.email).in_(target_emails)).all()
+        }
         users_added = 0
         for email, pwd, name, role in seed_users:
-            existing = db.query(User).filter(func.lower(User.email) == email).first()
-            if not existing:
-                new_user = User(
+            if email not in existing_emails:
+                db.add(User(
                     email=email,
                     hashed_password=hash_password(pwd),
                     full_name=name,
                     role=role,
                     is_active=True,
                     created_at=utc_now()
-                )
-                db.add(new_user)
+                ))
                 users_added += 1
         if users_added > 0:
             db.commit()
             logger.info(f"Seeded {users_added} initial default user(s).")
 
-        # 2. Seed Ambulances
-        if not db.query(Ambulance).filter(Ambulance.id == "AMB-01").first():
-            ambs = [
-                Ambulance(id="AMB-01", call_sign="MEDIC-101", plate_number="DL-01-EM-4021", vehicle_type="Advanced Life Support", base_station="Metro City Hospital"),
-                Ambulance(id="AMB-02", call_sign="RESCUE-202", plate_number="DL-01-EM-7890", vehicle_type="Trauma Critical Care", base_station="North Substation"),
-                Ambulance(id="AMB-03", call_sign="PARAMEDIC-303", plate_number="DL-02-EM-1122", vehicle_type="Basic Life Support", base_station="East Health Depot")
-            ]
-            db.add_all(ambs)
+        # 2. Seed Ambulances (single batched lookup)
+        default_ambulances = [
+            Ambulance(id="AMB-01", call_sign="MEDIC-101", plate_number="DL-01-EM-4021", vehicle_type="Advanced Life Support", base_station="Metro City Hospital"),
+            Ambulance(id="AMB-02", call_sign="RESCUE-202", plate_number="DL-01-EM-7890", vehicle_type="Trauma Critical Care", base_station="North Substation"),
+            Ambulance(id="AMB-03", call_sign="PARAMEDIC-303", plate_number="DL-02-EM-1122", vehicle_type="Basic Life Support", base_station="East Health Depot"),
+        ]
+        existing_amb_ids = {
+            row[0] for row in db.query(Ambulance.id).filter(Ambulance.id.in_([a.id for a in default_ambulances])).all()
+        }
+        missing_ambs = [a for a in default_ambulances if a.id not in existing_amb_ids]
+        if missing_ambs:
+            db.add_all(missing_ambs)
             db.commit()
-            logger.info("Default ambulances created.")
+            logger.info(f"Seeded {len(missing_ambs)} default ambulance(s).")
 
-        # 3. Seed Junctions
-        if not db.query(Junction).filter(Junction.id == "JNC-01").first():
-            junctions_list = [
-                Junction(id="JNC-01", name="Central Avenue - 5th Cross", code="CA-5C", latitude=28.6139, longitude=77.2090, zone="ZONE-CENTRAL", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
-                Junction(id="JNC-02", name="Metro Hospital Intersection", code="MH-INT", latitude=28.6180, longitude=77.2140, zone="ZONE-HOSPITAL", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
-                Junction(id="JNC-03", name="Ring Road Flyover Junction", code="RR-FJ", latitude=28.6220, longitude=77.2190, zone="ZONE-NORTH", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
-                Junction(id="JNC-04", name="Tech Boulevard Crossing", code="TB-CR", latitude=28.6250, longitude=77.2250, zone="ZONE-TECH", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
-                Junction(id="JNC-05", name="Emergency Trauma Corridor Exit", code="ETC-EX", latitude=28.6300, longitude=77.2300, zone="ZONE-HOSPITAL", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now())
-            ]
-            db.add_all(junctions_list)
+        # 3. Seed Junctions (single batched lookup)
+        default_junctions = [
+            Junction(id="JNC-01", name="Central Avenue - 5th Cross", code="CA-5C", latitude=28.6139, longitude=77.2090, zone="ZONE-CENTRAL", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
+            Junction(id="JNC-02", name="Metro Hospital Intersection", code="MH-INT", latitude=28.6180, longitude=77.2140, zone="ZONE-HOSPITAL", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
+            Junction(id="JNC-03", name="Ring Road Flyover Junction", code="RR-FJ", latitude=28.6220, longitude=77.2190, zone="ZONE-NORTH", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
+            Junction(id="JNC-04", name="Tech Boulevard Crossing", code="TB-CR", latitude=28.6250, longitude=77.2250, zone="ZONE-TECH", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
+            Junction(id="JNC-05", name="Emergency Trauma Corridor Exit", code="ETC-EX", latitude=28.6300, longitude=77.2300, zone="ZONE-HOSPITAL", current_signal_state=SignalState.NORMAL_CYCLE, is_online=True, last_heartbeat=utc_now()),
+        ]
+        existing_jnc_ids = {
+            row[0] for row in db.query(Junction.id).filter(Junction.id.in_([j.id for j in default_junctions])).all()
+        }
+        missing_jncs = [j for j in default_junctions if j.id not in existing_jnc_ids]
+        if missing_jncs:
+            db.add_all(missing_jncs)
             db.commit()
-            logger.info("Default test junctions created.")
+            logger.info(f"Seeded {len(missing_jncs)} default junction(s).")
 
-        # 4. Seed Registered Hardware Devices (Per-device check and upgrade)
+        # 4. Seed Registered Hardware Devices (single batched lookup)
         default_devices = [
             ("ESP32-AMB-01", "Ambulance 01 Cloud/LoRa Unit", DeviceType.ESP32_AMBULANCE, "AMBULANCE", "dev-key-amb-secret-101", None, "AMB-01"),
             ("ESP8266-JNC-01", "Central Avenue Junction Gateway", DeviceType.ESP8266_JUNCTION, "TRAFFIC_JUNCTION", "dev-key-jnc-secret-001", "JNC-01", None),
             ("HOSP-TERM-01", "City Trauma Reception Terminal", DeviceType.HOSPITAL, "HOSPITAL", "dev-key-hosp-secret-201", "JNC-05", None),
             ("OPS-CONSOLE-01", "Operations Command Console", DeviceType.OPERATOR, "OPERATOR", "dev-key-ops-secret-301", None, None),
         ]
+        existing_devices = {
+            d.hardware_id: d
+            for d in db.query(RegisteredDevice).filter(
+                RegisteredDevice.hardware_id.in_([row[0] for row in default_devices])
+            ).all()
+        }
+        devices_dirty = False
         for hw_id, name, dev_type, role, dev_key, jnc_id, amb_id in default_devices:
-            dev = db.query(RegisteredDevice).filter(RegisteredDevice.hardware_id == hw_id).first()
+            dev = existing_devices.get(hw_id)
             if not dev:
-                dev = RegisteredDevice(
+                db.add(RegisteredDevice(
                     hardware_id=hw_id,
                     name=name,
                     device_type=dev_type,
@@ -105,88 +133,103 @@ def seed_initial_data():
                     health_status="HEALTHY",
                     last_seen_at=utc_now(),
                     is_active=True
-                )
-                db.add(dev)
+                ))
+                devices_dirty = True
             else:
                 if not dev.name:
                     dev.name = name
-                if not dev.role or dev.role == "AMBULANCE" and role != "AMBULANCE":
+                    devices_dirty = True
+                if not dev.role or (dev.role == "AMBULANCE" and role != "AMBULANCE"):
                     dev.role = role
+                    devices_dirty = True
                 if not dev.connection_status:
                     dev.connection_status = "ONLINE"
+                    devices_dirty = True
                 if not dev.health_status:
                     dev.health_status = "HEALTHY"
+                    devices_dirty = True
                 if not dev.last_seen_at:
                     dev.last_seen_at = utc_now()
-        db.commit()
-        logger.info("Default registered multi-device fleet initialized.")
-
-        # 5. Seed Municipal Receiving Hospitals
-        if not db.query(Hospital).filter(Hospital.id == "HOSP-01").first():
-            hospitals_list = [
-                Hospital(
-                    id="HOSP-01",
-                    name="City Emergency Trauma Center",
-                    junction_id="JNC-05",
-                    latitude=28.6300,
-                    longitude=77.2300,
-                    readiness_status=HospitalReadiness.TRAUMA_READY,
-                    available_icu_beds=12,
-                    total_icu_beds=16,
-                    specialties="Trauma Level 1, Neuro Surgery, Severe Resuscitation",
-                    is_accepting_emergencies=True
-                ),
-                Hospital(
-                    id="HOSP-02",
-                    name="Metro General Hospital",
-                    junction_id="JNC-02",
-                    latitude=28.6180,
-                    longitude=77.2140,
-                    readiness_status=HospitalReadiness.CAPACITY_NOMINAL,
-                    available_icu_beds=6,
-                    total_icu_beds=10,
-                    specialties="Cardiology, Stroke Unit, Urgent Care",
-                    is_accepting_emergencies=True
-                ),
-                Hospital(
-                    id="HOSP-03",
-                    name="North Substation Staging Depot",
-                    junction_id="JNC-03",
-                    latitude=28.6220,
-                    longitude=77.2190,
-                    readiness_status=HospitalReadiness.AMBULATORY_ONLY,
-                    available_icu_beds=2,
-                    total_icu_beds=4,
-                    specialties="Ambulatory Services, First Responder Staging",
-                    is_accepting_emergencies=True
-                )
-            ]
-            db.add_all(hospitals_list)
+                    devices_dirty = True
+        if devices_dirty:
             db.commit()
-            logger.info("Default receiving hospitals created.")
+            logger.info("Default registered multi-device fleet synchronized.")
+
+        # 5. Seed Municipal Receiving Hospitals (single batched lookup)
+        default_hospitals = [
+            Hospital(
+                id="HOSP-01",
+                name="City Emergency Trauma Center",
+                junction_id="JNC-05",
+                latitude=28.6300,
+                longitude=77.2300,
+                readiness_status=HospitalReadiness.TRAUMA_READY,
+                available_icu_beds=12,
+                total_icu_beds=16,
+                specialties="Trauma Level 1, Neuro Surgery, Severe Resuscitation",
+                is_accepting_emergencies=True
+            ),
+            Hospital(
+                id="HOSP-02",
+                name="Metro General Hospital",
+                junction_id="JNC-02",
+                latitude=28.6180,
+                longitude=77.2140,
+                readiness_status=HospitalReadiness.CAPACITY_NOMINAL,
+                available_icu_beds=6,
+                total_icu_beds=10,
+                specialties="Cardiology, Stroke Unit, Urgent Care",
+                is_accepting_emergencies=True
+            ),
+            Hospital(
+                id="HOSP-03",
+                name="North Substation Staging Depot",
+                junction_id="JNC-03",
+                latitude=28.6220,
+                longitude=77.2190,
+                readiness_status=HospitalReadiness.AMBULATORY_ONLY,
+                available_icu_beds=2,
+                total_icu_beds=4,
+                specialties="Ambulatory Services, First Responder Staging",
+                is_accepting_emergencies=True
+            ),
+        ]
+        existing_hosp_ids = {
+            row[0] for row in db.query(Hospital.id).filter(Hospital.id.in_([h.id for h in default_hospitals])).all()
+        }
+        missing_hosps = [h for h in default_hospitals if h.id not in existing_hosp_ids]
+        if missing_hosps:
+            db.add_all(missing_hosps)
+            db.commit()
+            logger.info(f"Seeded {len(missing_hosps)} default hospital(s).")
     finally:
         db.close()
 
 
+def initialize_database_sync():
+    """Runs idempotent schema creation, compatibility migration, and initial seeding."""
+    logger.info(f"Running RouteX database initialization [env={settings.ENVIRONMENT}]...")
+    Base.metadata.create_all(bind=engine)
+    ensure_schema_compatibility(raise_on_error=True)
+    seed_initial_data()
+    logger.info("RouteX startup: Database schema and seed data initialized successfully.")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Safe startup initialization
-    try:
-        logger.info(f"Starting RouteX backend service [env={settings.ENVIRONMENT}]...")
-        Base.metadata.create_all(bind=engine)
-        ensure_schema_compatibility()
-        seed_initial_data()
-        logger.info("RouteX startup: Database schema and seed data initialized successfully.")
-    except Exception as e:
-        logger.error(f"Fatal error during database startup: {e}")
-        if settings.ENVIRONMENT.lower() == "production":
-            raise e
+    # Kick off single-flight DB initialization in the background so Uvicorn binds $PORT immediately
+    logger.info(f"Starting RouteX backend service [env={settings.ENVIRONMENT}]...")
+    begin_database_initialization(initialize_database_sync, background=True)
     yield
     # Graceful shutdown cleanup
     logger.info("Initiating graceful shutdown of RouteX backend service...")
     try:
-        engine.dispose()
-        logger.info("Database engine connection pool disposed cleanly.")
+        finished = wait_for_init_shutdown(timeout=20.0)
+        if finished:
+            engine.dispose()
+            logger.info("Database engine connection pool disposed cleanly.")
+        else:
+            logger.warning("Timed out waiting for initialization thread before pool disposal; skipping unsafe dispose.")
     except Exception as e:
         logger.warning(f"Error during database pool cleanup on shutdown: {e}")
     logger.info("RouteX backend service shutdown complete.")
@@ -261,21 +304,21 @@ def root():
 
 @app.get("/health")
 def health_check():
-    db_status = "CONNECTED"
-    is_ready = True
-    try:
-        with SessionLocal() as db:
-            db.execute(text("SELECT 1"))
-    except Exception as e:
-        logger.error(f"Health check DB probe error: {e}")
-        db_status = f"ERROR: {type(e).__name__}"
-        is_ready = False
-
+    """Lightweight HTTP liveness probe; never blocks on DB initialization or queries."""
+    init_state = get_database_init_state()
+    init_status = init_state["status"]
+    is_ready = init_status == "READY"
+    db_status = (
+        "CONNECTED"
+        if is_ready
+        else ("INITIALIZING" if init_status in ("PENDING", "INITIALIZING") else "UNREADY")
+    )
     payload = {
-        "status": "HEALTHY" if is_ready else "DEGRADED",
+        "status": "HEALTHY",
         "process": "ALIVE",
         "ready": is_ready,
         "database": db_status,
+        "init_status": init_status,
         "system": settings.PROJECT_NAME,
         "version": settings.VERSION,
         "environment": settings.ENVIRONMENT,
@@ -286,7 +329,7 @@ def health_check():
             "ready": "/ready"
         }
     }
-    return JSONResponse(status_code=200 if is_ready else 503, content=payload)
+    return JSONResponse(status_code=200, content=payload)
 
 
 @app.get(f"{settings.API_V1_STR}/health")
@@ -296,24 +339,57 @@ def api_health_check():
 
 @app.get("/ready")
 def readiness_check():
+    """Reports true readiness only after schema/seed init completes and DB responds."""
+    init_state = get_database_init_state()
+    init_status = init_state["status"]
+
+    if init_status in ("PENDING", "INITIALIZING"):
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "INITIALIZING",
+                "ready": False,
+                "process": "ALIVE",
+                "database": "INITIALIZING",
+                "environment": settings.ENVIRONMENT,
+            }
+        )
+
+    if init_status == "FAILED":
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "UNREADY",
+                "ready": False,
+                "process": "ALIVE",
+                "database": "ERROR",
+                "detail": init_state.get("error") or "Database initialization failed",
+                "environment": settings.ENVIRONMENT,
+            }
+        )
+
     try:
         with SessionLocal() as db:
             db.execute(text("SELECT 1"))
         return {
             "status": "READY",
+            "ready": True,
             "process": "ALIVE",
             "database": "CONNECTED",
-            "environment": settings.ENVIRONMENT
+            "init_duration_ms": init_state.get("duration_ms"),
+            "environment": settings.ENVIRONMENT,
         }
     except Exception as e:
-        logger.error(f"Readiness check failed: {e}")
+        logger.error(f"Readiness check failed: {type(e).__name__}")
         return JSONResponse(
             status_code=503,
             content={
                 "status": "UNREADY",
+                "ready": False,
                 "process": "ALIVE",
                 "database": f"ERROR: {type(e).__name__}",
-                "detail": str(e)
+                "detail": str(e),
+                "environment": settings.ENVIRONMENT,
             }
         )
 
@@ -334,6 +410,9 @@ async def websocket_endpoint(websocket: WebSocket):
     try:
         db = next(db_gen)
         user = verify_jwt_user(token, db)
+    except Exception:
+        await websocket.close(code=status.WS_1013_TRY_AGAIN_LATER, reason="Service initializing or unavailable")
+        return
     finally:
         db_gen.close()
 

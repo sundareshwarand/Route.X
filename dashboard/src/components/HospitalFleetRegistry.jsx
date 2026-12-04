@@ -20,10 +20,11 @@ import {
 } from 'lucide-react';
 import { opsService } from '../services/api';
 
-export default function HospitalFleetRegistry({ onRefresh }) {
+export default function HospitalFleetRegistry({ user, onRefresh }) {
   const [hospitals, setHospitals] = useState([]);
   const [ambulances, setAmbulances] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [errorMessage, setErrorMessage] = useState(null);
 
   // Route Comparison Sandbox States
   const [startJunction, setStartJunction] = useState('JNC-01');
@@ -31,6 +32,8 @@ export default function HospitalFleetRegistry({ onRefresh }) {
   const [simulateCongestion, setSimulateCongestion] = useState(true);
   const [comparisonResult, setComparisonResult] = useState(null);
   const [comparing, setComparing] = useState(false);
+
+  const isOperatorOrAdmin = ['operator', 'admin'].includes((user?.role || '').toLowerCase());
 
   const fetchData = async () => {
     try {
@@ -55,6 +58,7 @@ export default function HospitalFleetRegistry({ onRefresh }) {
   const handleCompareRoutes = async () => {
     try {
       setComparing(true);
+      setErrorMessage(null);
       const payload = {
         start_junction_id: startJunction,
         destination_hospital_id: selectedHospitalId,
@@ -65,9 +69,20 @@ export default function HospitalFleetRegistry({ onRefresh }) {
       const res = await opsService.compareRoutes(payload);
       setComparisonResult(res);
     } catch (err) {
-      alert(`Route comparison failed: ${err.message}`);
+      setErrorMessage(`Route comparison failed: ${err.response?.data?.detail || err.message}`);
     } finally {
       setComparing(false);
+    }
+  };
+
+  const handleAmbulanceStatusOverride = async (ambulanceId, nextStatus) => {
+    try {
+      setErrorMessage(null);
+      await opsService.updateAmbulanceStatus(ambulanceId, nextStatus);
+      await fetchData();
+      if (onRefresh) onRefresh();
+    } catch (err) {
+      setErrorMessage(`Fleet status update rejected: ${err.response?.data?.detail || err.message}`);
     }
   };
 
@@ -99,6 +114,12 @@ export default function HospitalFleetRegistry({ onRefresh }) {
       </div>
 
       {/* Hospital Network Grid */}
+      {errorMessage && (
+        <div className="p-3 bg-command-red/10 border border-command-red/30 rounded-xl text-xs text-command-red flex items-center justify-between font-mono">
+          <span>{errorMessage}</span>
+          <button onClick={() => setErrorMessage(null)} className="text-command-red hover:text-white ml-2">✕</button>
+        </div>
+      )}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         {loading && hospitals.length === 0 ? (
           <div className="col-span-full bg-command-panel border border-command-border rounded-xl p-8 text-center text-xs text-command-subtext font-mono">
@@ -226,12 +247,11 @@ export default function HospitalFleetRegistry({ onRefresh }) {
 
                 <div className="pt-2 border-t border-command-border/50 flex items-center justify-between">
                   <span className="text-[10px] text-command-muted font-mono">State Override:</span>
-                  {isMaint ? (
+                  {!isOperatorOrAdmin ? (
+                    <span className="text-[10px] text-command-muted font-mono">Operator Only</span>
+                  ) : isMaint ? (
                     <button
-                      onClick={async () => {
-                        await opsService.updateAmbulanceStatus(amb.id, 'IDLE');
-                        fetchData();
-                      }}
+                      onClick={() => handleAmbulanceStatusOverride(amb.id, 'IDLE')}
                       className="text-[10px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/25 font-mono font-bold transition"
                     >
                       Clear Maint
@@ -239,10 +259,7 @@ export default function HospitalFleetRegistry({ onRefresh }) {
                   ) : (
                     <button
                       disabled={isEnRoute}
-                      onClick={async () => {
-                        await opsService.updateAmbulanceStatus(amb.id, 'MAINTENANCE');
-                        fetchData();
-                      }}
+                      onClick={() => handleAmbulanceStatusOverride(amb.id, 'MAINTENANCE')}
                       className={`text-[10px] px-2 py-0.5 rounded font-mono font-bold transition ${isEnRoute ? 'bg-command-panel text-command-muted/40 border border-command-border cursor-not-allowed' : 'bg-amber-500/15 text-amber-400 border border-amber-500/30 hover:bg-amber-500/25'}`}
                       title={isEnRoute ? 'Cannot set maintenance while ambulance is active EN_ROUTE' : 'Mark ambulance as under maintenance'}
                     >

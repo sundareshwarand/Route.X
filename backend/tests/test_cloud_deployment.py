@@ -191,3 +191,155 @@ def test_production_persistence_validation():
         DATABASE_URL="postgresql://user:pass@ep-cool-db.us-east-2.aws.neon.tech/neondb?sslmode=require"
     )
     assert prod_settings.DATABASE_URL.startswith("postgresql://")
+
+
+def test_ai_deadline_fallback_to_flash_lite():
+    """Verify Gemini AI falls back to gemini-3.5-flash-lite cleanly on 504 DEADLINE_EXCEEDED without stalling."""
+    from unittest.mock import MagicMock, patch
+    from app.services.ai_service import ai_service, RouteExplanationRequest
+    from app.config import settings
+
+    req = RouteExplanationRequest(
+        origin="JNC-01",
+        destination="JNC-05",
+        calculated_distance_meters=1600.0,
+        estimated_transit_seconds=115.0,
+        route_junctions=["JNC-01", "JNC-02", "JNC-03", "JNC-05"],
+    )
+
+    mock_ok_resp = MagicMock()
+    mock_ok_resp.text = "Advisory fallback summary via flash-lite."
+
+    calls = []
+
+    def fake_generate(model, contents):
+        calls.append(model)
+        if model != "gemini-3.5-flash-lite":
+            raise Exception("ServerError 504 DEADLINE_EXCEEDED")
+        return mock_ok_resp
+
+    mock_client = MagicMock()
+    mock_client.models.generate_content.side_effect = fake_generate
+
+    with patch.object(settings, "GEMINI_MODEL", "gemini-3.5-flash"), \
+         patch.object(ai_service, "is_configured", return_value=True), \
+         patch.object(ai_service, "_get_client", return_value=mock_client):
+        result = ai_service.explain_route(req)
+
+    assert calls == ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+    assert result.status == "SUCCESS"
+    assert result.model_used == "gemini-3.5-flash-lite"
+    assert result.is_advisory is True
+
+
+def test_analytics_summary_and_devices_endpoints():
+    """Verify consolidated analytics summary and device fleet listing work reliably."""
+    res_an = client.get("/api/analytics/summary")
+    assert res_an.status_code == 200
+    an_data = res_an.json()
+    for field in [
+        "total_requests",
+        "completed_requests",
+        "failed_requests",
+        "expired_requests",
+        "cancelled_requests",
+        "active_requests",
+        "avg_ack_duration_seconds",
+        "avg_priority_duration_seconds",
+        "online_junctions_count",
+        "total_junctions_count",
+    ]:
+        assert field in an_data
+
+    res_dev = client.get("/api/hardware/devices")
+    assert res_dev.status_code == 200
+    assert isinstance(res_dev.json(), list)
+
+
+def test_register_privilege_escalation_blocked():
+    """Public registration must reject unauthenticated OPERATOR/ADMIN role elevation."""
+    res_op = client.post("/api/auth/register", json={
+        "email": "attacker_op@example.com",
+        "password": "StrongPassword123",
+        "full_name": "Unauthorized Operator",
+        "role": "operator",
+    })
+    assert res_op.status_code == 403
+
+    res_adm = client.post("/api/auth/register", json={
+        "email": "attacker_admin@example.com",
+        "password": "StrongPassword123",
+        "full_name": "Unauthorized Admin",
+        "role": "admin",
+    })
+    assert res_adm.status_code == 403
+
+
+def test_login_rate_limiting_and_recovery():
+    """Repeated failed password attempts trigger HTTP 429 and are cleared safely."""
+    import uuid
+    probe_email = f"ratelimit_{uuid.uuid4().hex[:8]}@routex.org"
+    for _ in range(10):
+        res = client.post("/api/auth/login/json", json={
+            "email": probe_email,
+            "password": "wrong-password-123"
+        })
+        assert res.status_code == 401
+
+    blocked = client.post("/api/auth/login/json", json={
+        "email": probe_email,
+        "password": "wrong-password-123"
+    })
+    assert blocked.status_code == 429
+    assert "Retry-After" in blocked.headers
+
+
+def test_websocket_auth_heartbeat_and_multi_client_broadcast():
+    """Verify WS requires valid JWT, sends CONNECTED, handles ping/pong, and broadcasts to multiple clients."""
+    import asyncio
+    from starlette.websockets import WebSocketDisconnect
+    from app.services.ws_manager import ws_manager
+
+    # 1. Missing token is rejected with policy violation close code
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws"):
+            pass
+
+    # 2. Invalid token is rejected
+    with pytest.raises(WebSocketDisconnect):
+        with client.websocket_connect("/ws?token=invalid.jwt.token"):
+            pass
+
+    # 3. Authenticated multi-client connection + initial state + heartbeat + broadcast
+    import os
+    login_resp = client.post(
+        "/api/auth/login",
+        data={"username": "operator@routex.org", "password": os.getenv("ROUTEX_OPERATOR_PASSWORD", "operator123")}
+    )
+    if login_resp.status_code != 200:
+        login_resp = client.post(
+            "/api/auth/login",
+            data={"username": "test_operator@routex.org", "password": "password123"}
+        )
+    assert login_resp.status_code == 200
+    token = login_resp.json()["access_token"]
+
+    with client.websocket_connect(f"/ws?token={token}") as ws1, \
+         client.websocket_connect(f"/ws?token={token}") as ws2:
+        init1 = ws1.receive_json()
+        init2 = ws2.receive_json()
+        assert init1["event"] == "CONNECTED"
+        assert init2["event"] == "CONNECTED"
+
+        ws1.send_text("ping")
+        pong = ws1.receive_json()
+        assert pong["event"] == "pong"
+
+        # Trigger broadcast across all connected authenticated listeners
+        ws1.portal.call(ws_manager.broadcast, "JUNCTION_SIGNAL_UPDATE", {"junction_id": "JNC-01", "signal_state": "PRIORITY_ACTIVE"})
+        msg1 = ws1.receive_json()
+        msg2 = ws2.receive_json()
+        assert msg1["event"] == "JUNCTION_SIGNAL_UPDATE"
+        assert msg2["event"] == "JUNCTION_SIGNAL_UPDATE"
+        assert msg1["data"]["junction_id"] == "JNC-01"
+        assert msg2["data"]["junction_id"] == "JNC-01"

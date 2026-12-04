@@ -14,6 +14,17 @@ class ConnectionManager:
         await websocket.accept()
         self.active_connections.append(websocket)
         logger.info(f"WebSocket client connected. Total clients: {len(self.active_connections)}")
+        try:
+            await websocket.send_text(json.dumps({
+                "event": "CONNECTED",
+                "data": {
+                    "status": "ONLINE",
+                    "active_clients": len(self.active_connections),
+                }
+            }))
+        except Exception as e:
+            logger.warning(f"Error sending initial WebSocket state: {e}")
+            self.disconnect(websocket)
 
     def disconnect(self, websocket: WebSocket):
         if websocket in self.active_connections:

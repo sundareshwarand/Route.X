@@ -40,27 +40,39 @@ def create_access_token(data: dict, expires_delta: Optional[timedelta] = None) -
     return encoded_jwt
 
 
-def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> User:
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate authentication credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+def verify_jwt_user(token: Optional[str], db: Session) -> Optional[User]:
+    """Decode JWT and return active User or None without raising HTTPException."""
     if not token:
-        raise credentials_exception
+        return None
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         email: str = payload.get("sub")
         role: str = payload.get("role")
         user_id: str = payload.get("user_id")
         if email is None:
-            raise credentials_exception
+            return None
         token_data = TokenData(email=email, role=role, user_id=user_id)
     except JWTError:
-        raise credentials_exception
+        return None
 
     user = db.query(User).filter(User.id == token_data.user_id).first()
     if user is None or not user.is_active:
+        return None
+    return user
+
+
+def get_optional_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> Optional[User]:
+    return verify_jwt_user(token, db)
+
+
+def get_current_user(token: Optional[str] = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> User:
+    credentials_exception = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Could not validate authentication credentials",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    user = verify_jwt_user(token, db)
+    if user is None:
         raise credentials_exception
     return user
 
@@ -100,7 +112,7 @@ def verify_device_credentials(
         RegisteredDevice.is_active == True
     ).first()
 
-    if not device or device.device_key != x_device_key:
+    if not device or not hmac.compare_digest(device.device_key or "", x_device_key):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid device credentials or device is deactivated"

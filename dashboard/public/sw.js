@@ -1,5 +1,5 @@
 // RouteX Service Worker - Safe Static Asset Cache & PWA Support
-const CACHE_NAME = 'routex-v1.0.0';
+const CACHE_NAME = 'routex-v1.0.1';
 
 const STATIC_ASSETS = [
   '/',
@@ -33,14 +33,19 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Fetch: Security rule - NEVER cache API calls, tokens, or WebSocket handshakes
+// Fetch: Security rule - NEVER cache cross-origin, API calls, health probes, tokens, or WebSockets
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
 
-  // 1. Bypass Service Worker entirely for API, WebSocket, and dynamic auth endpoints
+  // 1. Bypass Service Worker entirely for cross-origin, API, health, WebSocket, and non-GET requests
   if (
-    url.pathname.startsWith('/api') || 
-    url.pathname.startsWith('/ws') || 
+    url.origin !== self.location.origin ||
+    url.pathname.startsWith('/api') ||
+    url.pathname.startsWith('/ws') ||
+    url.pathname === '/health' ||
+    url.pathname === '/ready' ||
+    url.pathname === '/docs' ||
+    url.pathname === '/openapi.json' ||
     url.pathname.includes('/auth') ||
     url.pathname.includes('/emergency') ||
     url.pathname.includes('/hardware') ||

@@ -21,6 +21,7 @@ export default function DiagnosticsTesting({ onRefresh }) {
   const [junctionId, setJunctionId] = useState('JNC-01');
   const [direction, setDirection] = useState('STRAIGHT');
   const [seqNumber, setSeqNumber] = useState(101);
+  const [activeRequestId, setActiveRequestId] = useState('');
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(false);
 
@@ -56,6 +57,7 @@ export default function DiagnosticsTesting({ onRefresh }) {
       addLog('TX_LORA_PACKET', payload);
       const res = await opsService.simulateLoRaEvent(payload);
       addLog('RX_SERVER_RESP', res);
+      if (res?.request_id) setActiveRequestId(res.request_id);
       setSeqNumber(prev => prev + 1);
       onRefresh();
     } catch (err) {
@@ -72,6 +74,7 @@ export default function DiagnosticsTesting({ onRefresh }) {
       addLog('POLL_NODE_MCU', { junction_id: junctionId });
       const res = await opsService.pollPendingCommand(junctionId);
       addLog('RESP_NODE_MCU_POLL', res);
+      if (res?.request_id) setActiveRequestId(res.request_id);
       onRefresh();
     } catch (err) {
       addLog('ERROR_POLL', err.response?.data || err.message);
@@ -82,10 +85,15 @@ export default function DiagnosticsTesting({ onRefresh }) {
 
   // 3. Simulate NodeMCU ACK Priority Active
   const handleAckPriority = async (reqId) => {
+    const targetId = reqId || activeRequestId;
+    if (!targetId) {
+      addLog('ERROR_ACK', { detail: 'No active request_id captured. Transmit a LoRa packet or Poll Pending Queue first.' });
+      return;
+    }
     try {
       setLoading(true);
       const payload = {
-        request_id: reqId || 'sim-active-req',
+        request_id: targetId,
         junction_id: junctionId,
         status: 'PRIORITY_ACTIVE',
         signal_state: 'PRIORITY_ACTIVE',
@@ -106,10 +114,15 @@ export default function DiagnosticsTesting({ onRefresh }) {
 
   // 4. Simulate Safe Reversion
   const handleAckRevert = async (reqId) => {
+    const targetId = reqId || activeRequestId;
+    if (!targetId) {
+      addLog('ERROR_REVERT', { detail: 'No active request_id captured. Transmit a LoRa packet or Poll Pending Queue first.' });
+      return;
+    }
     try {
       setLoading(true);
       const payload = {
-        request_id: reqId || 'sim-active-req',
+        request_id: targetId,
         junction_id: junctionId,
         status: 'COMPLETED',
         signal_state: 'NORMAL_CYCLE',
@@ -256,6 +269,17 @@ export default function DiagnosticsTesting({ onRefresh }) {
             <div className="flex items-center space-x-2 pb-3 border-b border-command-border">
               <Cpu className="w-4 h-4 text-emerald-400" />
               <h3 className="font-bold text-sm text-command-text tracking-tight">Virtual NodeMCU ESP8266 Gateway Emulator</h3>
+            </div>
+
+            <div>
+              <label className="text-[10px] font-mono uppercase text-command-muted block mb-1">Active Request ID (Auto-Captured on TX / Poll)</label>
+              <input
+                type="text"
+                value={activeRequestId}
+                onChange={(e) => setActiveRequestId(e.target.value)}
+                placeholder="Transmit LoRa packet or Poll queue to capture ID..."
+                className="w-full bg-command-surface border border-command-border rounded-lg px-2.5 py-1.5 text-xs font-mono text-sky-300 focus:outline-none focus:border-sky-500"
+              />
             </div>
 
             <div className="flex flex-wrap gap-2.5">

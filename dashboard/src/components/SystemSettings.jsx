@@ -19,13 +19,15 @@ import {
   ExternalLink,
   Terminal
 } from 'lucide-react';
-import { authService, getBaseUrl, aiService } from '../services/api';
+import { authService, getBaseUrl, aiService, normalizeApiUrl } from '../services/api';
 
 export default function SystemSettings({ user, onLogout }) {
   const [apiUrl, setApiUrl] = useState(localStorage.getItem('ROUTEX_API_URL') || getBaseUrl());
   const [saved, setSaved] = useState(false);
   const [aiStatus, setAiStatus] = useState(null);
   const [refreshingAi, setRefreshingAi] = useState(false);
+  const [endpointTest, setEndpointTest] = useState(null);
+  const [testingEndpoint, setTestingEndpoint] = useState(false);
 
   const fetchAiStatus = () => {
     setRefreshingAi(true);
@@ -40,9 +42,29 @@ export default function SystemSettings({ user, onLogout }) {
   }, []);
 
   const handleSave = () => {
-    localStorage.setItem('ROUTEX_API_URL', apiUrl);
+    const cleaned = normalizeApiUrl(apiUrl);
+    if (!cleaned) {
+      localStorage.removeItem('ROUTEX_API_URL');
+      setApiUrl(getBaseUrl());
+    } else {
+      localStorage.setItem('ROUTEX_API_URL', cleaned);
+      setApiUrl(cleaned);
+    }
     setSaved(true);
     setTimeout(() => setSaved(false), 3000);
+  };
+
+  const handleTestEndpoint = async () => {
+    setTestingEndpoint(true);
+    const res = await authService.testEndpoint(apiUrl || getBaseUrl());
+    setEndpointTest(res);
+    setTestingEndpoint(false);
+  };
+
+  const handleResetDefault = () => {
+    localStorage.removeItem('ROUTEX_API_URL');
+    setApiUrl(getBaseUrl());
+    setEndpointTest(null);
   };
 
   const isAiActive = aiStatus?.is_configured ?? false;
@@ -268,16 +290,44 @@ export default function SystemSettings({ user, onLogout }) {
           </span>
         </div>
 
-        <div className="flex justify-between items-center pt-2 border-t border-command-border/50">
-          <span className="text-xs text-command-subtext">Changes persist in local browser storage across dashboard sessions.</span>
-          <button 
-            onClick={handleSave}
-            className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white font-semibold rounded-lg text-xs flex items-center space-x-1.5 shadow-sm transition"
+        <div className="flex flex-wrap justify-between items-center gap-3 pt-2 border-t border-command-border/50">
+          <button
+            type="button"
+            onClick={handleResetDefault}
+            className="text-xs text-command-subtext hover:text-sky-300 underline font-mono"
           >
-            {saved ? <Check className="w-4 h-4" /> : <Save className="w-4 h-4" />}
-            <span>{saved ? 'Saved Successfully' : 'Save Endpoint'}</span>
+            Reset to Auto-Detected Default
           </button>
+          <div className="flex items-center space-x-2">
+            <button
+              type="button"
+              disabled={testingEndpoint}
+              onClick={handleTestEndpoint}
+              className="px-3 py-2 bg-command-surface hover:bg-command-border border border-command-border text-sky-400 font-semibold rounded-lg text-xs flex items-center space-x-1.5 transition disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${testingEndpoint ? 'animate-spin' : ''}`} />
+              <span>{testingEndpoint ? 'Testing...' : 'Test Connection'}</span>
+            </button>
+            <button
+              onClick={handleSave}
+              className="px-4 py-2 bg-sky-600 hover:bg-sky-500 text-white font-semibold rounded-lg text-xs flex items-center space-x-1.5 shadow-sm transition"
+            >
+              {saved ? <Check className="w-4 h-4" /> : <Save className="w-4 h-4" />}
+              <span>{saved ? 'Saved Successfully' : 'Save Endpoint'}</span>
+            </button>
+          </div>
         </div>
+        {endpointTest && (
+          <div className={`p-3 rounded-lg border font-mono text-xs ${
+            endpointTest.ok
+              ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+              : 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+          }`}>
+            {endpointTest.ok
+              ? `✓ Endpoint reachable (${endpointTest.latencyMs}ms) — Database: ${endpointTest.data?.database || 'CONNECTED'}`
+              : `✕ Endpoint unreachable (${endpointTest.error || 'Network error'})`}
+          </div>
+        )}
       </div>
 
       {/* Current User Session */}

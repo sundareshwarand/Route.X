@@ -28,10 +28,14 @@ from ..config import settings
 router = APIRouter(prefix="/analytics", tags=["Analytics"])
 
 
-def format_timestamp(dt: datetime) -> str:
+def _to_naive_utc(dt: datetime) -> datetime:
     if dt.tzinfo is not None:
-        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
-    return dt.strftime("%Y-%m-%dT%H:%M:%S")
+        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def format_timestamp(dt: datetime) -> str:
+    return _to_naive_utc(dt).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def compute_entry_hash(sequence_number: int, prev_hash: str, event_type: str, entity_id: str, payload_json: str, timestamp_str: str) -> str:
@@ -75,50 +79,66 @@ def append_audit_ledger_entry(
 def get_analytics_summary(db: Session = Depends(get_db)):
     check_and_expire_requests(db)
 
-    total_reqs = db.query(EmergencyRequest).count()
-    completed_reqs = db.query(EmergencyRequest).filter(EmergencyRequest.status == RequestStatus.COMPLETED).count()
-    failed_reqs = db.query(EmergencyRequest).filter(EmergencyRequest.status == RequestStatus.FAILED).count()
-    expired_reqs = db.query(EmergencyRequest).filter(EmergencyRequest.status == RequestStatus.EXPIRED).count()
-    cancelled_reqs = db.query(EmergencyRequest).filter(EmergencyRequest.status == RequestStatus.CANCELLED).count()
-    active_reqs = db.query(EmergencyRequest).filter(
-        EmergencyRequest.status.in_([RequestStatus.PENDING, RequestStatus.RECEIVED, RequestStatus.PRIORITY_ACTIVE])
-    ).count()
-
-    # Calculate average acknowledgment duration (requested_at to acknowledged_at)
-    acked_reqs = db.query(EmergencyRequest).filter(
-        EmergencyRequest.acknowledged_at.isnot(None)
+    # Single scan of minimal columns reduces remote Neon round-trips from 9 queries down to 1
+    reqs = db.query(
+        EmergencyRequest.status,
+        EmergencyRequest.requested_at,
+        EmergencyRequest.acknowledged_at,
+        EmergencyRequest.activated_at,
+        EmergencyRequest.completed_at,
+        EmergencyRequest.is_verified_hardware
     ).all()
-    ack_durations = [
-        (r.acknowledged_at - r.requested_at).total_seconds()
-        for r in acked_reqs
-        if r.acknowledged_at > r.requested_at
-    ]
+
+    total_reqs = len(reqs)
+    completed_reqs = 0
+    failed_reqs = 0
+    expired_reqs = 0
+    cancelled_reqs = 0
+    active_reqs = 0
+    hardware_verified_count = 0
+    ack_durations = []
+    prio_durations = []
+
+    active_statuses = {RequestStatus.PENDING, RequestStatus.RECEIVED, RequestStatus.PRIORITY_ACTIVE}
+    for req_status, requested_at, acknowledged_at, activated_at, completed_at, is_verified_hw in reqs:
+        if req_status == RequestStatus.COMPLETED:
+            completed_reqs += 1
+        elif req_status == RequestStatus.FAILED:
+            failed_reqs += 1
+        elif req_status == RequestStatus.EXPIRED:
+            expired_reqs += 1
+        elif req_status == RequestStatus.CANCELLED:
+            cancelled_reqs += 1
+        elif req_status in active_statuses:
+            active_reqs += 1
+
+        if is_verified_hw:
+            hardware_verified_count += 1
+        if acknowledged_at and requested_at:
+            ack_dt = _to_naive_utc(acknowledged_at)
+            req_dt = _to_naive_utc(requested_at)
+            if ack_dt > req_dt:
+                ack_durations.append((ack_dt - req_dt).total_seconds())
+        if completed_at and activated_at:
+            comp_dt = _to_naive_utc(completed_at)
+            act_dt = _to_naive_utc(activated_at)
+            if comp_dt > act_dt:
+                prio_durations.append((comp_dt - act_dt).total_seconds())
+
     avg_ack_duration = round(sum(ack_durations) / len(ack_durations), 2) if ack_durations else 0.0
-
-    # Calculate average priority duration (activated_at to completed_at)
-    completed_with_active = db.query(EmergencyRequest).filter(
-        EmergencyRequest.activated_at.isnot(None),
-        EmergencyRequest.completed_at.isnot(None)
-    ).all()
-    prio_durations = [
-        (r.completed_at - r.activated_at).total_seconds()
-        for r in completed_with_active
-        if r.completed_at > r.activated_at
-    ]
     avg_prio_duration = round(sum(prio_durations) / len(prio_durations), 2) if prio_durations else 0.0
 
     total_alerts = db.query(NearbyVehicleAlert).count()
 
-    total_junctions = db.query(Junction).count()
     now = utc_now()
     threshold = timedelta(seconds=settings.HEARTBEAT_TIMEOUT_SECONDS)
-    all_junctions = db.query(Junction).all()
+    all_junctions = db.query(Junction.last_heartbeat).all()
+    total_junctions = len(all_junctions)
     online_count = sum(
-        1 for j in all_junctions
-        if j.last_heartbeat and (now - (j.last_heartbeat.replace(tzinfo=now.tzinfo) if j.last_heartbeat.tzinfo is None else j.last_heartbeat)) < threshold
+        1 for (hb,) in all_junctions
+        if hb and (now - (hb.replace(tzinfo=now.tzinfo) if hb.tzinfo is None else hb)) < threshold
     )
 
-    hardware_verified_count = db.query(EmergencyRequest).filter(EmergencyRequest.is_verified_hardware == True).count()
     simulated_count = total_reqs - hardware_verified_count
 
     return {

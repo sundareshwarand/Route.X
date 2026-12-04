@@ -14,12 +14,18 @@ import {
 } from 'lucide-react';
 import { opsService } from '../services/api';
 
-export default function ActiveRequests({ requests = [], onRefresh }) {
+export default function ActiveRequests({ requests = [], junctions = [], user, onRefresh }) {
   const [filterJunction, setFilterJunction] = useState('ALL');
   const [filterStatus, setFilterStatus] = useState('ALL');
   const [cancellingId, setCancellingId] = useState(null);
   const [cancelReason, setCancelReason] = useState('Operator command override');
   const [actionLoading, setActionLoading] = useState(false);
+  const [actionError, setActionError] = useState(null);
+  const [dispatchOpen, setDispatchOpen] = useState(false);
+  const [newAmbulanceId, setNewAmbulanceId] = useState('AMB-01');
+  const [newJunctionId, setNewJunctionId] = useState('JNC-01');
+  const [newDirection, setNewDirection] = useState('STRAIGHT');
+  const [newPriority, setNewPriority] = useState('CRITICAL');
 
   const filteredRequests = requests.filter(r => {
     if (filterJunction !== 'ALL' && r.junction_id !== filterJunction) return false;
@@ -27,14 +33,50 @@ export default function ActiveRequests({ requests = [], onRefresh }) {
     return true;
   });
 
+  const handleDispatch = async (e) => {
+    e.preventDefault();
+    try {
+      setActionLoading(true);
+      setActionError(null);
+      await opsService.createRequest({
+        ambulance_id: newAmbulanceId,
+        junction_id: newJunctionId,
+        direction: newDirection,
+        triage_priority: newPriority,
+        duration_seconds: 30,
+        clearance_seconds: 3
+      });
+      setDispatchOpen(false);
+      onRefresh();
+    } catch (err) {
+      setActionError(`Dispatch error: ${err.response?.data?.detail || err.message}`);
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
+  const handleComplete = async (id) => {
+    try {
+      setActionLoading(true);
+      setActionError(null);
+      await opsService.completeRequest(id);
+      onRefresh();
+    } catch (err) {
+      setActionError(`Completion error: ${err.response?.data?.detail || err.message}`);
+    } finally {
+      setActionLoading(false);
+    }
+  };
+
   const handleCancel = async (id) => {
     try {
       setActionLoading(true);
+      setActionError(null);
       await opsService.cancelRequest(id, cancelReason);
       setCancellingId(null);
       onRefresh();
     } catch (err) {
-      alert(`Error cancelling request: ${err.response?.data?.detail || err.message}`);
+      setActionError(`Error cancelling request: ${err.response?.data?.detail || err.message}`);
     } finally {
       setActionLoading(false);
     }
@@ -76,8 +118,24 @@ export default function ActiveRequests({ requests = [], onRefresh }) {
             <option value="CANCELLED">Operator Cancelled</option>
             <option value="EXPIRED">Timeout Expired</option>
           </select>
+
+          <button
+            type="button"
+            onClick={() => { setActionError(null); setDispatchOpen(true); }}
+            className="px-3.5 py-1.5 bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold rounded-lg text-xs font-mono flex items-center space-x-1.5 transition shadow-command-glow-cyan"
+          >
+            <Radio className="w-3.5 h-3.5" />
+            <span>+ DISPATCH PRIORITY</span>
+          </button>
         </div>
       </div>
+
+      {actionError && (
+        <div className="p-3 bg-command-red/10 border border-command-red/30 rounded-xl text-xs text-command-red flex items-center justify-between font-mono">
+          <span>{actionError}</span>
+          <button onClick={() => setActionError(null)} className="text-command-red hover:text-white ml-2">✕</button>
+        </div>
+      )}
 
       {/* Requests List */}
       <div className="space-y-4">
@@ -158,13 +216,24 @@ export default function ActiveRequests({ requests = [], onRefresh }) {
                     </div>
 
                     {['PENDING', 'RECEIVED', 'PRIORITY_ACTIVE'].includes(req.status) && (
-                      <button 
-                        onClick={() => setCancellingId(req.id)}
-                        className="px-3 py-1.5 bg-command-red/10 border border-command-red/30 hover:bg-command-red/20 text-command-red rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition font-mono"
-                      >
-                        <Ban className="w-3.5 h-3.5" />
-                        <span>OVERRIDE</span>
-                      </button>
+                      <div className="flex items-center space-x-2">
+                        <button
+                          disabled={actionLoading}
+                          onClick={() => handleComplete(req.id)}
+                          className="px-3 py-1.5 bg-emerald-500/10 border border-emerald-500/30 hover:bg-emerald-500/20 text-emerald-400 rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition font-mono disabled:opacity-50"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          <span>COMPLETE</span>
+                        </button>
+                        <button
+                          disabled={actionLoading}
+                          onClick={() => setCancellingId(req.id)}
+                          className="px-3 py-1.5 bg-command-red/10 border border-command-red/30 hover:bg-command-red/20 text-command-red rounded-lg text-xs font-semibold flex items-center space-x-1.5 transition font-mono disabled:opacity-50"
+                        >
+                          <Ban className="w-3.5 h-3.5" />
+                          <span>OVERRIDE</span>
+                        </button>
+                      </div>
                     )}
                   </div>
                 </div>
@@ -220,6 +289,84 @@ export default function ActiveRequests({ requests = [], onRefresh }) {
           })
         )}
       </div>
+
+      {/* Dispatch Priority Request Modal */}
+      {dispatchOpen && (
+        <div className="fixed inset-0 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4 z-50">
+          <form onSubmit={handleDispatch} className="bg-command-panel border border-command-border rounded-xl p-5 max-w-md w-full space-y-4 shadow-command-card">
+            <h4 className="font-bold text-command-text text-sm flex items-center space-x-2">
+              <Radio className="w-4 h-4 text-sky-400" />
+              <span>Dispatch Emergency Priority Request</span>
+            </h4>
+            <div className="grid grid-cols-2 gap-3 text-xs font-mono">
+              <div>
+                <label className="block text-[10px] uppercase text-command-muted mb-1">Ambulance Unit</label>
+                <select
+                  value={newAmbulanceId}
+                  onChange={(e) => setNewAmbulanceId(e.target.value)}
+                  className="w-full bg-command-surface border border-command-border rounded-lg p-2 text-command-text"
+                >
+                  <option value="AMB-01">AMB-01 (MEDIC-101)</option>
+                  <option value="AMB-02">AMB-02 (RESCUE-202)</option>
+                  <option value="AMB-03">AMB-03 (PARAMEDIC-303)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase text-command-muted mb-1">Target Junction</label>
+                <select
+                  value={newJunctionId}
+                  onChange={(e) => setNewJunctionId(e.target.value)}
+                  className="w-full bg-command-surface border border-command-border rounded-lg p-2 text-command-text"
+                >
+                  {(junctions.length > 0 ? junctions : [{ id: 'JNC-01', name: 'Central Avenue' }, { id: 'JNC-02', name: 'Metro Hospital' }, { id: 'JNC-03', name: 'Ring Road' }, { id: 'JNC-04', name: 'Tech Blvd' }, { id: 'JNC-05', name: 'Trauma Exit' }]).map(j => (
+                    <option key={j.id} value={j.id}>{j.id} ({j.name})</option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase text-command-muted mb-1">Approach Direction</label>
+                <select
+                  value={newDirection}
+                  onChange={(e) => setNewDirection(e.target.value)}
+                  className="w-full bg-command-surface border border-command-border rounded-lg p-2 text-command-text"
+                >
+                  <option value="STRAIGHT">STRAIGHT</option>
+                  <option value="LEFT">LEFT</option>
+                  <option value="RIGHT">RIGHT</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[10px] uppercase text-command-muted mb-1">Triage Priority</label>
+                <select
+                  value={newPriority}
+                  onChange={(e) => setNewPriority(e.target.value)}
+                  className="w-full bg-command-surface border border-command-border rounded-lg p-2 text-command-text"
+                >
+                  <option value="CRITICAL">CRITICAL</option>
+                  <option value="URGENT">URGENT</option>
+                  <option value="STANDARD">STANDARD</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end space-x-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setDispatchOpen(false)}
+                className="px-3 py-1.5 bg-command-surface hover:bg-command-border text-command-subtext rounded-lg text-xs font-mono"
+              >
+                CANCEL
+              </button>
+              <button
+                type="submit"
+                disabled={actionLoading}
+                className="px-4 py-1.5 bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold rounded-lg text-xs font-mono disabled:opacity-50"
+              >
+                {actionLoading ? 'DISPATCHING...' : 'TRANSMIT PRIORITY'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
       {/* Cancel Override Dialog */}
       {cancellingId && (

@@ -1,7 +1,5 @@
 import axios from 'axios';
 
-export const DEFAULT_CLOUD_API_URL = import.meta.env.VITE_API_BASE_URL || 'https://routex-api.onrender.com/api';
-
 export const normalizeApiUrl = (url) => {
   if (!url) return '';
   let cleaned = url.trim().replace(/\/+$/, '');
@@ -11,16 +9,23 @@ export const normalizeApiUrl = (url) => {
   return cleaned;
 };
 
+export const DEFAULT_CLOUD_API_URL = normalizeApiUrl(
+  import.meta.env.VITE_API_BASE_URL || 'https://routex-api.onrender.com/api'
+);
+
 export const getBaseUrl = () => {
   if (typeof window !== 'undefined') {
     // In Capacitor Android app, check if we're on mobile
     const isCapacitor = !!(window.Capacitor || (window.location.protocol === 'https:' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')));
+    const isHttps = window.location.protocol === 'https:';
 
     const saved = localStorage.getItem('ROUTEX_API_URL');
     if (saved && saved.trim()) {
       const normalizedSaved = normalizeApiUrl(saved);
-      // On mobile APK, discard any stale localhost/127.0.0.1 left from prior sessions
-      if (isCapacitor && (normalizedSaved.includes('localhost') || normalizedSaved.includes('127.0.0.1'))) {
+      // Discard stale local/insecure URLs on mobile APK or public HTTPS origins (prevents Mixed Content)
+      const isLocalUrl = normalizedSaved.includes('localhost') || normalizedSaved.includes('127.0.0.1');
+      const isInsecureOnHttps = isHttps && !isCapacitor && normalizedSaved.startsWith('http://');
+      if ((isCapacitor && isLocalUrl) || isInsecureOnHttps) {
         localStorage.removeItem('ROUTEX_API_URL');
       } else {
         return normalizedSaved;
@@ -35,8 +40,7 @@ export const getBaseUrl = () => {
       return DEFAULT_CLOUD_API_URL;
     }
 
-    const hostname = window.location.hostname || 'localhost';
-    const isHttps = window.location.protocol === 'https:';
+    const hostname = window.location.hostname || '127.0.0.1';
     if (isHttps && hostname !== 'localhost' && hostname !== '127.0.0.1') {
       // If served on static hosting (e.g. Render static site, Vercel, Netlify, GitHub Pages),
       // point to the cloud API endpoint instead of the static CDN origin
@@ -53,32 +57,46 @@ export const getBaseUrl = () => {
       }
       return `${window.location.origin}/api`;
     }
-    return `http://${hostname}:8000/api`;
+    // Use 127.0.0.1 instead of localhost in local dev to avoid Windows IPv6 [::1] 2000ms TCP fallback delay
+    const devHost = hostname === 'localhost' ? '127.0.0.1' : hostname;
+    return `http://${devHost}:8000/api`;
   }
   return normalizeApiUrl(import.meta.env.VITE_API_BASE_URL || DEFAULT_CLOUD_API_URL);
 };
 
-export const getWsUrl = () => {
+export const getWsUrl = ({ includeToken = false } = {}) => {
+  let wsBase = 'ws://localhost:8000/ws';
   if (typeof window !== 'undefined') {
     const saved = localStorage.getItem('ROUTEX_WS_URL');
-    if (saved) return saved;
     const envWs = import.meta.env.VITE_WS_URL;
-    if (envWs) return envWs;
+    if (saved) {
+      wsBase = saved;
+    } else if (envWs) {
+      wsBase = envWs;
+    } else {
+      // Dynamically derive WebSocket URL directly from the active API base URL
+      try {
+        const baseUrl = getBaseUrl();
+        const url = new URL(baseUrl);
+        const isSecure = url.protocol === 'https:' || url.protocol === 'wss:';
+        const wsProtocol = isSecure ? 'wss:' : 'ws:';
+        wsBase = `${wsProtocol}//${url.host}/ws`;
+      } catch {
+        const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const hostname = window.location.hostname || 'localhost';
+        wsBase = `${protocol}//${hostname}:8000/ws`;
+      }
+    }
 
-    // Dynamically derive WebSocket URL directly from the active API base URL
-    try {
-      const baseUrl = getBaseUrl();
-      const url = new URL(baseUrl);
-      const isSecure = url.protocol === 'https:' || url.protocol === 'wss:';
-      const wsProtocol = isSecure ? 'wss:' : 'ws:';
-      return `${wsProtocol}//${url.host}/ws`;
-    } catch {
-      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const hostname = window.location.hostname || 'localhost';
-      return `${protocol}//${hostname}:8000/ws`;
+    if (includeToken) {
+      const token = localStorage.getItem('ROUTEX_TOKEN');
+      if (token) {
+        const sep = wsBase.includes('?') ? '&' : '?';
+        return `${wsBase}${sep}token=${encodeURIComponent(token)}`;
+      }
     }
   }
-  return 'ws://localhost:8000/ws';
+  return wsBase;
 };
 
 export const api = axios.create({
@@ -98,7 +116,7 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
-// Automatic resilient retry for safe idempotent GET queries across transient network drops
+// Automatic resilient retry for safe idempotent GET queries and expired-session handling
 api.interceptors.response.use(
   (response) => response,
   async (error) => {
@@ -109,6 +127,15 @@ api.interceptors.response.use(
         await new Promise((resolve) => setTimeout(resolve, 1500));
         return api(config);
       }
+    }
+    if (
+      error.response?.status === 401 &&
+      typeof window !== 'undefined' &&
+      config?.url &&
+      !config.url.includes('/auth/login') &&
+      localStorage.getItem('ROUTEX_TOKEN')
+    ) {
+      window.dispatchEvent(new CustomEvent('routex:unauthorized'));
     }
     return Promise.reject(error);
   }
@@ -477,11 +504,11 @@ export const aiService = {
     }
   },
   explainRoute: async (routeData) => {
-    const res = await api.post('/ai/explain-route', routeData);
+    const res = await api.post('/ai/explain-route', routeData, { timeout: 22000 });
     return res.data;
   },
   getIncidentSummary: async (incidentData) => {
-    const res = await api.post('/ai/incident-summary', incidentData);
+    const res = await api.post('/ai/incident-summary', incidentData, { timeout: 22000 });
     return res.data;
   }
 };

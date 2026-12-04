@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { 
   Activity, 
   MapPin, 
@@ -73,12 +73,62 @@ const NAV_GROUPS = [
   }
 ];
 
+const VALID_TAB_IDS = new Set(NAV_GROUPS.flatMap(g => g.items.map(i => i.id)));
+
+function resolveInitialTab() {
+  if (typeof window !== 'undefined') {
+    const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+    if (seg && VALID_TAB_IDS.has(seg)) {
+      return seg;
+    }
+    const saved = localStorage.getItem('ROUTEX_ACTIVE_TAB');
+    if (saved && VALID_TAB_IDS.has(saved)) {
+      return saved;
+    }
+  }
+  return 'overview';
+}
+
 export default function App() {
   const [user, setUser] = useState(() => {
-    const saved = localStorage.getItem('ROUTEX_USER');
-    return saved ? JSON.parse(saved) : null;
+    try {
+      const token = localStorage.getItem('ROUTEX_TOKEN');
+      const saved = localStorage.getItem('ROUTEX_USER');
+      if (!token || !saved || saved === 'undefined') return null;
+      return JSON.parse(saved);
+    } catch {
+      localStorage.removeItem('ROUTEX_USER');
+      localStorage.removeItem('ROUTEX_TOKEN');
+      return null;
+    }
   });
-  const [activeTab, setActiveTab] = useState('overview');
+  const [activeTab, setActiveTab] = useState(() => resolveInitialTab());
+  const isFetchingRef = useRef(false);
+
+  const navigateToTab = useCallback((tabId) => {
+    const nextTab = VALID_TAB_IDS.has(tabId) ? tabId : 'overview';
+    setActiveTab(nextTab);
+    try {
+      localStorage.setItem('ROUTEX_ACTIVE_TAB', nextTab);
+      if (typeof window !== 'undefined' && window.location.protocol.startsWith('http')) {
+        const targetPath = nextTab === 'overview' ? '/' : `/${nextTab}`;
+        if (window.location.pathname !== targetPath) {
+          window.history.pushState({ tab: nextTab }, '', targetPath);
+        }
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0];
+      const next = seg && VALID_TAB_IDS.has(seg) ? seg : 'overview';
+      setActiveTab(next);
+      try { localStorage.setItem('ROUTEX_ACTIVE_TAB', next); } catch {}
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
   
   // Application Data States
   const [analytics, setAnalytics] = useState(null);
@@ -95,7 +145,7 @@ export default function App() {
   const [fetchError, setFetchError] = useState(null);
 
   // Login Form States
-  const [loginEmail, setLoginEmail] = useState('operator@routex.org');
+  const [loginEmail, setLoginEmail] = useState(() => (import.meta.env.PROD ? '' : 'operator@routex.org'));
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [loginLoading, setLoginLoading] = useState(false);
@@ -156,26 +206,36 @@ export default function App() {
     }
   };
 
-  // Fetch Core Data
-  const fetchData = async () => {
+  // Fetch Core Data incrementally without overlapping calls
+  const fetchData = useCallback(async () => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
     try {
       setLoading(true);
-      const [anData, jncData, reqData, altData, aiData, devData] = await Promise.all([
-        opsService.getAnalytics().catch((err) => { console.warn("Analytics fetch error:", err); return null; }),
-        opsService.getJunctions().catch((err) => { console.warn("Junctions fetch error:", err); return null; }),
-        opsService.getRequests().catch((err) => { console.warn("Requests fetch error:", err); return null; }),
-        opsService.getAlerts().catch((err) => { console.warn("Alerts fetch error:", err); return null; }),
-        aiService.getStatus().catch((err) => { console.warn("AI status fetch error:", err); return null; }),
-        opsService.getDevices().catch((err) => { console.warn("Devices fetch error:", err); return []; })
-      ]);
-      if (anData) setAnalytics(anData);
-      if (jncData) setJunctions(jncData);
-      if (reqData) setActiveRequests(reqData);
-      if (altData) setAlerts(altData);
-      if (aiData) setAiStatus(aiData);
-      if (devData) setDevices(devData);
+      let anySucceeded = false;
 
-      if (!anData && !jncData && !reqData && !altData) {
+      await Promise.all([
+        opsService.getAnalytics()
+          .then((data) => { if (data) { setAnalytics(data); anySucceeded = true; } })
+          .catch((err) => { console.warn("Analytics fetch error:", err); }),
+        opsService.getJunctions()
+          .then((data) => { if (data) { setJunctions(data); anySucceeded = true; } })
+          .catch((err) => { console.warn("Junctions fetch error:", err); }),
+        opsService.getRequests()
+          .then((data) => { if (data) { setActiveRequests(data); anySucceeded = true; } })
+          .catch((err) => { console.warn("Requests fetch error:", err); }),
+        opsService.getAlerts()
+          .then((data) => { if (data) { setAlerts(data); anySucceeded = true; } })
+          .catch((err) => { console.warn("Alerts fetch error:", err); }),
+        aiService.getStatus()
+          .then((data) => { if (data) { setAiStatus(data); } })
+          .catch((err) => { console.warn("AI status fetch error:", err); }),
+        opsService.getDevices()
+          .then((data) => { if (data) { setDevices(data); anySucceeded = true; } })
+          .catch((err) => { console.warn("Devices fetch error:", err); }),
+      ]);
+
+      if (!anySucceeded) {
         setFetchError(`Unable to connect to RouteX backend at ${getBaseUrl()}`);
       } else {
         setFetchError(null);
@@ -185,9 +245,33 @@ export default function App() {
       console.error("Data refresh failed", err);
       setFetchError(`Data refresh error: ${err.message || 'Network error'}`);
     } finally {
+      isFetchingRef.current = false;
       setLoading(false);
     }
-  };
+  }, []);
+
+  // Validate stored JWT session & handle unauthorized auto-logout
+  useEffect(() => {
+    const onUnauthorized = () => {
+      authService.logout();
+      setUser(null);
+      setLoginError('Session expired or unauthorized. Please authenticate again.');
+    };
+    window.addEventListener('routex:unauthorized', onUnauthorized);
+    if (localStorage.getItem('ROUTEX_TOKEN')) {
+      authService.getCurrentUser()
+        .then((freshUser) => {
+          if (freshUser) {
+            setUser(freshUser);
+            localStorage.setItem('ROUTEX_USER', JSON.stringify(freshUser));
+          }
+        })
+        .catch(() => {
+          // 401 is handled by interceptor/event; network errors preserve offline session view
+        });
+    }
+    return () => window.removeEventListener('routex:unauthorized', onUnauthorized);
+  }, []);
 
   // Network Status Monitor (Detects cellular / Wi-Fi drops and recovery)
   useEffect(() => {
@@ -217,13 +301,14 @@ export default function App() {
     }
     let ws = null;
     let reconnectTimer = null;
+    let heartbeatTimer = null;
     let isSubscribed = true;
     let retryCount = 0;
 
     const connectWs = () => {
       if (!isSubscribed) return;
       setWsState(retryCount === 0 ? 'CONNECTING' : 'RECONNECTING');
-      const wsUrl = getWsUrl();
+      const wsUrl = getWsUrl({ includeToken: true });
 
       try {
         ws = new WebSocket(wsUrl);
@@ -232,9 +317,24 @@ export default function App() {
           setWsState('LIVE');
           setLastTelemetryTime(new Date().toLocaleTimeString());
           retryCount = 0;
+          if (heartbeatTimer) clearInterval(heartbeatTimer);
+          heartbeatTimer = setInterval(() => {
+            if (ws && ws.readyState === WebSocket.OPEN) {
+              ws.send('ping');
+            }
+          }, 25000);
         };
-        ws.onclose = () => {
+        ws.onclose = (closeEvent) => {
+          if (heartbeatTimer) {
+            clearInterval(heartbeatTimer);
+            heartbeatTimer = null;
+          }
           if (!isSubscribed) return;
+          if (closeEvent?.code === 1008) {
+            // Token rejected by server; avoid reconnect storm and verify session state
+            setWsState('DISCONNECTED');
+            return;
+          }
           setWsState('RECONNECTING');
           const delay = Math.min(10000, 1500 * Math.pow(1.5, retryCount) + Math.random() * 500);
           retryCount++;
@@ -249,9 +349,13 @@ export default function App() {
           setLastTelemetryTime(new Date().toLocaleTimeString());
           try {
             const payload = JSON.parse(event.data);
-            if (payload.event) {
-              fetchData();
+            if (!payload?.event || payload.event === 'pong' || payload.event === 'CONNECTED') return;
+            if (payload.event === 'SIMULATION_TICK' || payload.event === 'SIMULATION_STATE_CHANGE') {
+              // Forward high-frequency simulation frames directly without triggering a DB poll storm
+              window.dispatchEvent(new CustomEvent('routex:simulation_update', { detail: payload.data }));
+              return;
             }
+            fetchData();
           } catch (e) {}
         };
       } catch (e) {
@@ -266,6 +370,7 @@ export default function App() {
 
     return () => {
       isSubscribed = false;
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws) ws.close();
       setWsState('DISCONNECTED');
@@ -298,16 +403,20 @@ export default function App() {
   // Computed Unified Fleet Connection Indicator
   const connectionIndicator = !networkOnline
     ? { label: 'OFFLINE', color: 'text-rose-400 bg-rose-500/10 border-rose-500/30', dot: 'bg-rose-500' }
-    : wsState === 'LIVE' && endpointHealth.status === 'CONNECTED'
-    ? { label: 'ONLINE', color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30', dot: 'bg-emerald-400 animate-pulse' }
-    : wsState === 'RECONNECTING'
-    ? { label: 'RECONNECTING', color: 'text-purple-400 bg-purple-500/10 border-purple-500/30', dot: 'bg-purple-400 animate-ping' }
-    : endpointHealth.status === 'TIMEOUT'
-    ? { label: 'DEGRADED', color: 'text-yellow-400 bg-yellow-500/10 border-yellow-500/30', dot: 'bg-yellow-400' }
-    : endpointHealth.status === 'CONNECTING' || wsState === 'CONNECTING'
-    ? { label: 'CONNECTING', color: 'text-amber-400 bg-amber-500/10 border-amber-500/30', dot: 'bg-amber-400 animate-pulse' }
     : fetchError && fetchError.includes('401')
     ? { label: 'UNAUTHORIZED', color: 'text-rose-400 bg-rose-500/10 border-rose-500/30', dot: 'bg-rose-500' }
+    : endpointHealth.status === 'TIMEOUT'
+    ? { label: 'DEGRADED', color: 'text-yellow-400 bg-yellow-500/10 border-yellow-500/30', dot: 'bg-yellow-400' }
+    : endpointHealth.status === 'UNAVAILABLE' && fetchError
+    ? { label: 'DISCONNECTED', color: 'text-rose-400 bg-rose-500/10 border-rose-500/30', dot: 'bg-rose-500' }
+    : wsState === 'RECONNECTING'
+    ? { label: 'RECONNECTING', color: 'text-purple-400 bg-purple-500/10 border-purple-500/30', dot: 'bg-purple-400 animate-ping' }
+    : (endpointHealth.status === 'CONNECTED' && wsState === 'LIVE')
+    ? { label: 'ONLINE', color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30', dot: 'bg-emerald-400 animate-pulse' }
+    : endpointHealth.status === 'CONNECTING' || wsState === 'CONNECTING'
+    ? { label: 'CONNECTING', color: 'text-amber-400 bg-amber-500/10 border-amber-500/30', dot: 'bg-amber-400 animate-pulse' }
+    : endpointHealth.status === 'UNAVAILABLE'
+    ? { label: 'DEGRADED', color: 'text-amber-400 bg-amber-500/10 border-amber-500/30', dot: 'bg-amber-400' }
     : { label: 'ONLINE', color: 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30', dot: 'bg-emerald-400 animate-pulse' };
 
   // Enterprise Command Center Authentication Screen
@@ -368,7 +477,7 @@ export default function App() {
                 type="url"
                 value={serverUrlInput}
                 onChange={(e) => setServerUrlInput(e.target.value)}
-                placeholder="https://routex-backend.onrender.com/api"
+                placeholder="https://routex-api.onrender.com/api"
                 className="w-full bg-command-surface border border-command-border rounded-lg px-3 py-2 text-xs text-command-text font-mono focus:border-sky-500 focus:outline-none"
               />
               <div className="flex justify-between items-center pt-1">
@@ -502,30 +611,31 @@ export default function App() {
               </button>
             </form>
 
-            {/* Quick Demo Access Bar */}
-            <div className="pt-4 border-t border-command-border/60 space-y-2">
-              <span className="text-[11px] font-mono text-command-muted block text-center uppercase tracking-wider">
-                Authorized Preset Personas
-              </span>
-              <div className="grid grid-cols-2 gap-2">
-                <button 
-                  type="button"
-                  onClick={() => { setLoginEmail('operator@routex.org'); setLoginPassword(''); }}
-                  className="px-2.5 py-2 bg-command-surface hover:bg-command-border/70 rounded-lg border border-command-border text-center text-xs text-command-text transition flex flex-col items-center space-y-0.5"
-                >
-                  <span className="font-semibold text-sky-400 text-[11px]">Traffic Commander</span>
-                  <span className="text-[9px] text-command-muted font-mono">operator@routex.org</span>
-                </button>
-                <button 
-                  type="button"
-                  onClick={() => { setLoginEmail('driver1@routex.org'); setLoginPassword(''); }}
-                  className="px-2.5 py-2 bg-command-surface hover:bg-command-border/70 rounded-lg border border-command-border text-center text-xs text-command-text transition flex flex-col items-center space-y-0.5"
-                >
-                  <span className="font-semibold text-emerald-400 text-[11px]">Fleet Medic (AMB-01)</span>
-                  <span className="text-[9px] text-command-muted font-mono">driver1@routex.org</span>
-                </button>
+            {!import.meta.env.PROD && (
+              <div className="pt-4 border-t border-command-border/60 space-y-2">
+                <span className="text-[11px] font-mono text-command-muted block text-center uppercase tracking-wider">
+                  Authorized Preset Personas (Dev)
+                </span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => { setLoginEmail('operator@routex.org'); setLoginPassword(''); }}
+                    className="px-2.5 py-2 bg-command-surface hover:bg-command-border/70 rounded-lg border border-command-border text-center text-xs text-command-text transition flex flex-col items-center space-y-0.5"
+                  >
+                    <span className="font-semibold text-sky-400 text-[11px]">Traffic Commander</span>
+                    <span className="text-[9px] text-command-muted font-mono">operator@routex.org</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setLoginEmail('driver1@routex.org'); setLoginPassword(''); }}
+                    className="px-2.5 py-2 bg-command-surface hover:bg-command-border/70 rounded-lg border border-command-border text-center text-xs text-command-text transition flex flex-col items-center space-y-0.5"
+                  >
+                    <span className="font-semibold text-emerald-400 text-[11px]">Fleet Medic (AMB-01)</span>
+                    <span className="text-[9px] text-command-muted font-mono">driver1@routex.org</span>
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
 
@@ -696,7 +806,7 @@ export default function App() {
                     <button
                       key={item.id}
                       onClick={() => {
-                        setActiveTab(item.id);
+                        navigateToTab(item.id);
                         setMobileNavOpen(false);
                       }}
                       className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition group ${
@@ -752,6 +862,8 @@ export default function App() {
             {activeTab === 'requests' && (
               <ActiveRequests 
                 requests={activeRequests}
+                junctions={junctions}
+                user={user}
                 onRefresh={fetchData}
               />
             )}
@@ -771,6 +883,7 @@ export default function App() {
 
             {activeTab === 'hospitals' && (
               <HospitalFleetRegistry 
+                user={user}
                 onRefresh={fetchData}
               />
             )}

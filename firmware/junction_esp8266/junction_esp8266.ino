@@ -64,6 +64,7 @@ const char* DEVICE_KEY    = "dev-key-jnc-secret-001";
 // Signal States
 enum TrafficSignalState {
   STATE_NORMAL_CYCLE,
+  STATE_ALL_RED_CLEARANCE,
   STATE_PRIORITY_ACTIVE,
   STATE_SAFE_REVERSION
 };
@@ -72,11 +73,18 @@ TrafficSignalState currentState = STATE_NORMAL_CYCLE;
 String activeAmbulanceId = "";
 String activeDirection = "NONE";
 String activeRequestId = "";
+uint32_t clearanceEndTime = 0;
+uint32_t pendingDurationMs = 20000;
 uint32_t priorityEndTime = 0;
+const uint32_t ALL_RED_CLEARANCE_MS = 2000; // Minimum 2.0s all-red safety clearance
 uint32_t lastHeartbeatTime = 0;
 uint32_t lastServerPollTime = 0;
 uint32_t lastNormalCycleToggle = 0;
 bool normalGreenOn = true;
+
+bool isValidDirection(const String& dir) {
+  return dir == "LEFT" || dir == "STRAIGHT" || dir == "RIGHT";
+}
 
 // Deduplication
 String lastReceivedPacketId = "";
@@ -114,7 +122,19 @@ void updateOLED() {
 
   // Main State Box
   display.setCursor(0, 16);
-  if (currentState == STATE_PRIORITY_ACTIVE) {
+  if (currentState == STATE_ALL_RED_CLEARANCE) {
+    display.setTextSize(1);
+    display.println("ALL-RED CLEARANCE");
+
+    display.setTextSize(2);
+    display.setCursor(0, 30);
+    display.println("STOP ALL");
+
+    display.setTextSize(1);
+    display.setCursor(0, 52);
+    display.print("NEXT: ");
+    display.println(activeDirection);
+  } else if (currentState == STATE_PRIORITY_ACTIVE) {
     display.setTextSize(1);
     display.print("PRIORITY ACTIVE: ");
     uint32_t remaining = (priorityEndTime > millis()) ? (priorityEndTime - millis()) / 1000 : 0;
@@ -153,6 +173,7 @@ void sendHeartbeat() {
   secureClient.setInsecure();
   WiFiClient plainClient;
   HTTPClient http;
+  http.setTimeout(5000);
   String url = String(BACKEND_HOST) + "/hardware/heartbeat";
 
   StaticJsonDocument<200> doc;
@@ -192,6 +213,7 @@ void acknowledgeCommand(const String& reqId, const String& status, const String&
   secureClient.setInsecure();
   WiFiClient plainClient;
   HTTPClient http;
+  http.setTimeout(5000);
   String url = String(BACKEND_HOST) + "/hardware/acknowledge";
 
   StaticJsonDocument<256> doc;
@@ -227,6 +249,7 @@ void forwardLoRaEventToBackend(const String& loraJson, int rssi, float snr) {
   secureClient.setInsecure();
   WiFiClient plainClient;
   HTTPClient http;
+  http.setTimeout(5000);
   String url = String(BACKEND_HOST) + "/hardware/event";
 
   StaticJsonDocument<300> doc;
@@ -256,15 +279,34 @@ void forwardLoRaEventToBackend(const String& loraJson, int rssi, float snr) {
   http.end();
 }
 
+void beginPriorityClearance(const String& ambId, const String& dir, const String& reqId, uint32_t durationSec) {
+  if (!isValidDirection(dir)) {
+    Serial.printf("[SAFETY] Rejected invalid emergency direction '%s'\n", dir.c_str());
+    return;
+  }
+  activeAmbulanceId = ambId;
+  activeDirection = dir;
+  activeRequestId = reqId;
+  pendingDurationMs = (durationSec >= 5 && durationSec <= 120) ? (durationSec * 1000UL) : 20000UL;
+  currentState = STATE_ALL_RED_CLEARANCE;
+  clearanceEndTime = millis() + ALL_RED_CLEARANCE_MS;
+
+  // Deterministic 2.0s All-Red safety clearance before granting Priority Green
+  setSignalOutputs(true, false, false);
+  updateOLED();
+  Serial.println("[SAFETY] 2.0s ALL-RED CLEARANCE started before priority grant.");
+}
+
 void pollServerCommands() {
   if (WiFi.status() != WL_CONNECTED) return;
-  if (currentState == STATE_PRIORITY_ACTIVE) return; // Do not interrupt existing active transit
+  if (currentState == STATE_PRIORITY_ACTIVE || currentState == STATE_ALL_RED_CLEARANCE) return; // Do not interrupt existing active transit
 
   WiFiClientSecure secureClient;
   secureClient.setInsecure();
   WiFiClient plainClient;
   HTTPClient http;
-  String url = String(BACKEND_HOST) + "/hardware/pending/" + String(JUNCTION_ID);
+  http.setTimeout(5000);
+  String url = String(BACKEND_HOST) + "/hardware/pending-commands/" + String(JUNCTION_ID);
 
   if (url.startsWith("https://")) {
     http.begin(secureClient, url);
@@ -281,37 +323,19 @@ void pollServerCommands() {
     DeserializationError err = deserializeJson(doc, payload);
     if (!err && doc["has_command"] == true) {
       Serial.println("[COMMAND] Received pending priority command from backend!");
-      activeRequestId = doc["request_id"].as<String>();
-      activeAmbulanceId = doc["ambulance_id"].as<String>();
-      activeDirection = doc["direction"].as<String>();
+      String cmdReqId = doc["request_id"].as<String>();
+      String cmdAmbId = doc["ambulance_id"].as<String>();
+      String cmdDir = doc["direction"].as<String>();
       int durationSec = doc["duration_seconds"] | 20;
 
-      // Switch physical signal outputs safely
-      currentState = STATE_PRIORITY_ACTIVE;
-      priorityEndTime = millis() + (durationSec * 1000);
-      setSignalOutputs(false, false, true); // Red OFF, Normal Green OFF, Priority Green ON
-      updateOLED();
-
-      // Report confirmation ACK back to server
-      acknowledgeCommand(activeRequestId, "PRIORITY_ACTIVE", "PRIORITY_ACTIVE", activeDirection);
+      beginPriorityClearance(cmdAmbId, cmdDir, cmdReqId, durationSec);
     }
   }
   http.end();
 }
 
 void activatePriorityFromLoRa(const String& ambId, const String& dir, const String& reqId) {
-  activeAmbulanceId = ambId;
-  activeDirection = dir;
-  activeRequestId = reqId;
-  currentState = STATE_PRIORITY_ACTIVE;
-  priorityEndTime = millis() + (20 * 1000); // 20s default priority window
-
-  // Physical outputs: Drive Priority Green
-  setSignalOutputs(false, false, true);
-  updateOLED();
-
-  // Acknowledge priority activation to backend
-  acknowledgeCommand(reqId, "PRIORITY_ACTIVE", "PRIORITY_ACTIVE", dir);
+  beginPriorityClearance(ambId, dir, reqId, 20);
 }
 
 void revertToNormalCycle() {
@@ -420,25 +444,35 @@ void loop() {
       String pktId = doc["id"].as<String>();
       uint32_t seq = doc["seq"] | 0;
 
-      // Duplicate Check
-      if (pktId != lastReceivedPacketId || seq != lastReceivedSeq) {
+      // Duplicate Check & Direction Validation
+      if ((pktId != lastReceivedPacketId || seq != lastReceivedSeq) && isValidDirection(dir)) {
         lastReceivedPacketId = pktId;
         lastReceivedSeq = seq;
 
         // 1. Forward decoded event to RouteX backend (records request in RECEIVED state)
         forwardLoRaEventToBackend(incoming, rssi, snr);
 
-        // 2. Activate Priority outputs on physical hardware and acknowledge PRIORITY_ACTIVE
+        // 2. Enforce 2.0s All-Red clearance before physical Priority Green and ACK
         activatePriorityFromLoRa(ambId, dir, pktId);
       } else {
-        Serial.println("[LoRa RX] Duplicate packet within active window ignored.");
+        Serial.println("[LoRa RX] Duplicate or invalid-direction packet ignored.");
       }
     }
   }
 
-  // 2. Manage Priority Timeout & Safe Reversion
-  if (currentState == STATE_PRIORITY_ACTIVE) {
-    if (now >= priorityEndTime) {
+  // 2. Manage All-Red Clearance -> Priority Transition -> Timeout & Safe Reversion
+  if (currentState == STATE_ALL_RED_CLEARANCE) {
+    if ((int32_t)(now - clearanceEndTime) >= 0) {
+      currentState = STATE_PRIORITY_ACTIVE;
+      priorityEndTime = now + pendingDurationMs;
+      setSignalOutputs(false, false, true); // Red OFF, Normal Green OFF, Priority Green ON
+      updateOLED();
+      if (activeRequestId.length() > 0) {
+        acknowledgeCommand(activeRequestId, "PRIORITY_ACTIVE", "PRIORITY_ACTIVE", activeDirection);
+      }
+    }
+  } else if (currentState == STATE_PRIORITY_ACTIVE) {
+    if ((int32_t)(now - priorityEndTime) >= 0) {
       revertToNormalCycle();
     }
   } else {

@@ -95,6 +95,7 @@ void sendCloudTelemetry(float lat, float lon, float speedKmh, const char* direct
   }
 
   HTTPClient http;
+  http.setTimeout(5000);
   String url = String(CLOUD_API_URL) + "/hardware/telemetry";
 
   WiFiClientSecure secureClient;

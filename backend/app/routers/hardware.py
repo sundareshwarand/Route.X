@@ -298,8 +298,9 @@ def list_registered_devices(db: Session = Depends(get_db)):
     devices = db.query(RegisteredDevice).order_by(RegisteredDevice.created_at.asc()).all()
     # Auto-mark devices offline if last_seen > 120 seconds
     for d in devices:
-        if d.last_seen_at and (now - d.last_seen_at.replace(tzinfo=now.tzinfo if d.last_seen_at.tzinfo is None else None)).total_seconds() > 120:
-            if d.connection_status == "ONLINE":
+        if d.last_seen_at:
+            last_seen = d.last_seen_at if d.last_seen_at.tzinfo else d.last_seen_at.replace(tzinfo=now.tzinfo)
+            if (now - last_seen).total_seconds() > 120 and d.connection_status == "ONLINE":
                 d.connection_status = "OFFLINE"
     return devices
 

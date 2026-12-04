@@ -114,10 +114,40 @@ class GeminiAIService:
             return None
         try:
             from google import genai
-            return genai.Client(api_key=key)
+            from google.genai import types
+            # Enforce bounded 10s request deadline so Gemini latency never stalls API workers
+            return genai.Client(api_key=key, http_options=types.HttpOptions(timeout=10000))
         except Exception as e:
             logger.error("Failed to initialize Google GenAI Client: %s", str(e))
             return None
+
+    def _generate_with_fallback(self, client, prompt: str):
+        """Executes Gemini generation with automatic fallback to fast flash-lite model on timeout or unavailability."""
+        model_to_use = settings.GEMINI_MODEL or "gemini-3.5-flash-lite"
+        try:
+            response = client.models.generate_content(
+                model=model_to_use,
+                contents=prompt
+            )
+            return response, model_to_use
+        except Exception as model_err:
+            err_msg = str(model_err)
+            fallback_model = "gemini-3.5-flash-lite"
+            should_fallback = (
+                model_to_use != fallback_model
+                and any(
+                    token in err_msg.lower()
+                    for token in ("no longer available", "404", "504", "deadline_exceeded", "timed out", "timeout")
+                )
+            )
+            if should_fallback:
+                logger.info("Configured model %s failed/timed out (%s), falling back to %s", model_to_use, err_msg[:80], fallback_model)
+                response = client.models.generate_content(
+                    model=fallback_model,
+                    contents=prompt
+                )
+                return response, fallback_model
+            raise model_err
 
     def explain_route(self, req: RouteExplanationRequest) -> AIAdvisoryResponse:
         """
@@ -152,23 +182,7 @@ class GeminiAIService:
                 f"how it avoids delay points or all-red conflicts, and one specific safety precaution for the traffic commander."
             )
 
-            model_to_use = settings.GEMINI_MODEL
-            try:
-                response = client.models.generate_content(
-                    model=model_to_use,
-                    contents=prompt
-                )
-            except Exception as model_err:
-                err_msg = str(model_err)
-                if "no longer available" in err_msg or "404" in err_msg:
-                    logger.info("Configured model %s unavailable, falling back to gemini-3.5-flash", model_to_use)
-                    model_to_use = "gemini-3.5-flash"
-                    response = client.models.generate_content(
-                        model=model_to_use,
-                        contents=prompt
-                    )
-                else:
-                    raise model_err
+            response, model_to_use = self._generate_with_fallback(client, prompt)
 
             text_output = response.text if response and hasattr(response, "text") and response.text else ""
             if not text_output:
@@ -229,23 +243,7 @@ class GeminiAIService:
                 f"Assess whether clearance sequencing was followed and note any queuing delay."
             )
 
-            model_to_use = settings.GEMINI_MODEL
-            try:
-                response = client.models.generate_content(
-                    model=model_to_use,
-                    contents=prompt
-                )
-            except Exception as model_err:
-                err_msg = str(model_err)
-                if "no longer available" in err_msg or "404" in err_msg:
-                    logger.info("Configured model %s unavailable, falling back to gemini-3.5-flash", model_to_use)
-                    model_to_use = "gemini-3.5-flash"
-                    response = client.models.generate_content(
-                        model=model_to_use,
-                        contents=prompt
-                    )
-                else:
-                    raise model_err
+            response, model_to_use = self._generate_with_fallback(client, prompt)
 
             text_output = response.text if response and hasattr(response, "text") and response.text else ""
             if not text_output:

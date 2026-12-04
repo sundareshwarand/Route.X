@@ -36,7 +36,7 @@ export default function RoutePlanner({ junctions = [] }) {
       const res = await opsService.calculateRoute(startJunction, destJunction);
       setRouteResult(res);
     } catch (err) {
-      setErrorMessage(`Routing calculation error: ${err.message}`);
+      setErrorMessage(`Routing calculation error: ${err.response?.data?.detail || err.message}`);
     } finally {
       setLoading(false);
     }

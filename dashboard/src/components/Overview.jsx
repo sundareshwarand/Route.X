@@ -56,8 +56,15 @@ export default function Overview({ analytics, junctions = [], activeRequests = [
   useEffect(() => {
     fetchSimulationState();
     fetchFleet();
-    const interval = setInterval(fetchSimulationState, 1500);
-    return () => clearInterval(interval);
+    const handleSimUpdate = (evt) => {
+      if (evt?.detail) setSimulationStatus(evt.detail);
+    };
+    window.addEventListener('routex:simulation_update', handleSimUpdate);
+    const interval = setInterval(fetchSimulationState, 3000);
+    return () => {
+      window.removeEventListener('routex:simulation_update', handleSimUpdate);
+      clearInterval(interval);
+    };
   }, []);
 
   const latestActive = activeRequests.find(r => r.status === 'PRIORITY_ACTIVE' || r.status === 'RECEIVED') || activeRequests[0];
@@ -171,7 +178,7 @@ export default function Overview({ analytics, junctions = [], activeRequests = [
             <span className="text-3xl font-bold font-mono text-slate-100 tracking-tight">
               {onlineJunctionsCount}
             </span>
-            <span className="text-xs text-command-muted font-mono">/ {junctions.length || 5} Online</span>
+            <span className="text-xs text-command-muted font-mono">/ {junctions.length} Online</span>
           </div>
           <div className="mt-2 text-[11px] text-emerald-400 flex items-center space-x-1.5 border-t border-command-border/50 pt-2 font-mono">
             <CheckCircle2 className="w-3.5 h-3.5" />
@@ -189,12 +196,12 @@ export default function Overview({ analytics, junctions = [], activeRequests = [
           </div>
           <div className="mt-3 flex items-baseline space-x-2">
             <span className="text-3xl font-bold font-mono text-sky-400 tracking-tight">
-              {idleAmbulancesCount || (ambulances.length > 0 ? idleAmbulancesCount : 2)}
+              {idleAmbulancesCount}
             </span>
-            <span className="text-xs text-command-muted font-mono">Ready / {ambulances.length || 3} Total</span>
+            <span className="text-xs text-command-muted font-mono">Ready / {ambulances.length} Total</span>
           </div>
           <div className="mt-2 text-[11px] text-command-muted flex items-center justify-between border-t border-command-border/50 pt-2 font-mono">
-            <span className="text-emerald-400">En Route: {enRouteAmbulancesCount || (activeTransitsCount > 0 ? 1 : 0)}</span>
+            <span className="text-emerald-400">En Route: {enRouteAmbulancesCount}</span>
             <span className="text-amber-400">Maint: {maintenanceAmbulancesCount}</span>
           </div>
         </div>

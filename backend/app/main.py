@@ -2,15 +2,15 @@ import time
 import uuid
 import logging
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, Request
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from sqlalchemy import text
 from .config import settings
-from .database import engine, Base, SessionLocal, ensure_schema_compatibility
+from .database import engine, Base, SessionLocal, get_db, ensure_schema_compatibility
 from .models import User, UserRole, Ambulance, Junction, SignalState, RegisteredDevice, DeviceType, Hospital, HospitalReadiness, utc_now
-from .auth import hash_password, verify_password
+from .auth import hash_password, verify_password, verify_jwt_user
 from .services.ws_manager import ws_manager
 
 from .routers import auth, ambulances, junctions, emergency, hardware, alerts, analytics, reliability, simulation, hospitals, ai
@@ -320,6 +320,27 @@ def readiness_check():
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
+    # Extract JWT from ?token=... query param or Authorization Bearer header
+    token = websocket.query_params.get("token")
+    if not token:
+        auth_header = websocket.headers.get("authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:].strip()
+
+    # Validate token with a short-lived DB session (honors test get_db overrides)
+    db_dep = websocket.app.dependency_overrides.get(get_db, get_db)
+    db_gen = db_dep()
+    user = None
+    try:
+        db = next(db_gen)
+        user = verify_jwt_user(token, db)
+    finally:
+        db_gen.close()
+
+    if not user:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Authentication required")
+        return
+
     await ws_manager.connect(websocket)
     try:
         while True:
@@ -328,4 +349,6 @@ async def websocket_endpoint(websocket: WebSocket):
             if data == "ping":
                 await websocket.send_text('{"event": "pong"}')
     except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
         ws_manager.disconnect(websocket)

@@ -89,7 +89,7 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("GEMINI_API_KEY", "ROUTEX_GEMINI_API_KEY")
     )
     GEMINI_MODEL: str = Field(
-        default="gemini-3.5-flash",
+        default="gemini-3.5-flash-lite",
         validation_alias=AliasChoices("GEMINI_MODEL", "ROUTEX_GEMINI_MODEL")
     )
 
